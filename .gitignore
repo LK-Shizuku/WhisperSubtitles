@@ -1,0 +1,22 @@
+# Generated/downloaded by deploy.ps1
+/venv/
+/models/
+/bin/
+/tools/
+/cache/
+/tmp/
+/logs/
+
+# Python
+__pycache__/
+*.py[cod]
+
+# Logs / partial downloads
+*.log
+*.part
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
