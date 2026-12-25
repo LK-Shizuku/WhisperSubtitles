@@ -28,6 +28,14 @@ repository. Their own licenses apply.
   <https://huggingface.co/facebook/nllb-200-distilled-600M> — **CC-BY-NC-4.0**
   (non-commercial). Downloaded only with `deploy.cmd -WithNllb`.
 
+## Optional online translation
+
+- **Google Translate** — optional runtime translation option using the
+  `translate.googleapis.com` free web endpoint. This is not an official Google
+  Cloud Translation API integration; it requires network access, may be rate
+  limited, and sends the recognized Japanese text to Google. No Google code or
+  credentials are bundled with this repository.
+
 ## Python packages
 
 Installed from PyPI / the PyTorch CPU index at deployment time. See

@@ -6,7 +6,7 @@ WhisperSubtitles：为日语视频生成中日双语字幕。
 流程：
   1. ffmpeg 提取 16 kHz 单声道 WAV
   2. whisper.cpp (Vulkan / AMD GPU) 用 large-v3 转写日语
-  3. 本地 NLLB-200（或 Opus-MT）模型离线翻译成中文
+  3. 本地 NLLB-200 / Opus-MT 离线翻译成中文；也可通过 Google 网页接口在线翻译
   4. 输出 .ja.srt / .zh.srt / 双语 .zh-ja.srt（--order ja-zh 时双语文件为 .ja-zh.srt）
 
 注意：whisper-cli.exe 在 Windows 上遇到含中文/日文的绝对路径会崩溃，
@@ -27,6 +27,8 @@ import time
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
+
+from google_translate import GoogleTranslateClient, map_target_lang
 
 ROOT = Path(__file__).resolve().parents[1]
 WHISPER_EXE = ROOT / "bin" / "whisper" / "whisper-cli.exe"
@@ -429,7 +431,11 @@ def detect_translator_backend(directory: Path) -> str:
     return "nllb"
 
 
-def resolve_translator(args: argparse.Namespace) -> tuple[str, Path]:
+def resolve_translator(args: argparse.Namespace) -> tuple[str, Path | None]:
+    if args.translator == "google":
+        if getattr(args, "translator_model", None):
+            raise RuntimeError("--translator-model 不能与 --translator google 同时使用。")
+        return "google", None
     if args.translator_model:
         directory = Path(args.translator_model).expanduser()
         if not directory.is_absolute() and not directory.exists():
@@ -494,16 +500,31 @@ def polish_translation(source: str, translation: str) -> str:
 
 
 class Translator:
-    def __init__(self, backend: str, model_dir: Path, batch_size: int, beams: int, target_lang: str):
+    def __init__(self, backend: str, model_dir: Path | None, batch_size: int, beams: int,
+                 target_lang: str, proxy: str | None = None):
+        self.backend = backend
+        self.batch_size = max(1, batch_size)
+        self.beams = max(1, beams)
+        self.forced_bos = None
+        self.tokenizer = None
+        self.model = None
+        self.google = None
+        if backend == "google":
+            self.torch = None
+            self.google = GoogleTranslateClient(map_target_lang(target_lang), proxy=proxy)
+            log(
+                f"[翻译] 使用 Google 翻译（在线，目标语言 {self.google.target_lang}；"
+                "识别文本会发送到 Google）"
+            )
+            return
+
+        if model_dir is None:
+            raise RuntimeError("本地翻译后端缺少模型目录。")
         os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", str(TMP_DIR / "torchinductor"))
         import torch
         from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
 
         self.torch = torch
-        self.backend = backend
-        self.batch_size = max(1, batch_size)
-        self.beams = max(1, beams)
-        self.forced_bos = None
         t0 = time.time()
         log(f"[翻译] 加载本地模型 {model_dir.name}（{backend}）...")
         torch.set_num_threads(max(1, min(os.cpu_count() or 4, 16)))
@@ -536,6 +557,23 @@ class Translator:
         log(f"[翻译] 模型就绪（{time.time() - t0:.1f}s）")
 
     def translate(self, texts: list[str]) -> list[str]:
+        if not texts:
+            return []
+        if self.google is not None:
+            results: list[str] = []
+            total = len(texts)
+            t0 = time.time()
+            for idx, text in enumerate(texts, start=1):
+                results.append(clean_translation(self.google.translate(text)))
+                if idx == total or idx % max(1, self.batch_size) == 0:
+                    elapsed = time.time() - t0
+                    pct = idx / total * 100
+                    eta = elapsed / idx * (total - idx)
+                    log(
+                        f"[翻译] Google {idx}/{total} 段 ({pct:.0f}%)  "
+                        f"已用 {fmt_seconds(elapsed)}  预计剩余 {fmt_seconds(eta)}"
+                    )
+            return results
         torch = self.torch
         results: list[str] = []
         total = len(texts)
@@ -591,7 +629,7 @@ def write_srt(path: Path, segments: list[Segment], kind: str, order: str) -> Non
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="make_subtitles.py",
-        description="为日语视频生成中日双语字幕（whisper.cpp Vulkan + 本地 NLLB 翻译）。",
+        description="为日语视频生成中日双语字幕（whisper.cpp Vulkan + 本地/Google 翻译）。",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "示例：\n"
@@ -599,16 +637,19 @@ def build_parser() -> argparse.ArgumentParser:
             "  python make_subtitles.py \"D:\\videos\\ep01.mp4\" \"D:\\videos\\ep02.mp4\"\n"
             "  python make_subtitles.py \"D:\\videos\" -o \"D:\\subtitles\" --no-translate\n"
             "  python make_subtitles.py \"D:\\videos\\ep01.mp4\" --cpu --order ja-zh\n"
+            "  python make_subtitles.py \"D:\\videos\\ep01.mp4\" --translator google\n"
         ),
     )
     parser.add_argument("inputs", nargs="*", help="视频/音频文件或目录（目录会递归扫描）")
     parser.add_argument("-o", "--output-dir", help="字幕输出目录（默认与视频同目录）")
     parser.add_argument("--model", default=str(DEFAULT_MODEL), help="whisper.cpp ggml 模型路径")
     parser.add_argument("--no-translate", action="store_true", help="只转写日语，不翻译")
-    parser.add_argument("--translator", choices=["auto", "nllb", "opus"], default="auto",
-                        help="翻译模型类型（默认 auto：优先 opus，其次 nllb）")
-    parser.add_argument("--translator-model", help="翻译模型目录（覆盖默认路径）")
-    parser.add_argument("--target-lang", default="zho_Hans", help="NLLB 目标语言：zho_Hans（简体，默认）/ zho_Hant（繁体）")
+    parser.add_argument("--translator", choices=["auto", "nllb", "opus", "google"], default="auto",
+                        help="翻译后端：auto（本地，优先 opus 其次 nllb）/ opus / nllb / google（在线）")
+    parser.add_argument("--translator-model", help="本地翻译模型目录（仅 opus/nllb/auto 使用）")
+    parser.add_argument("--target-lang", default="zho_Hans",
+                        help="目标语言：NLLB 用 zho_Hans（默认）/ zho_Hant；Google 用 zho_Hans/zho_Hant 或 zh-CN/zh-TW")
+    parser.add_argument("--proxy", help="仅 Google 翻译使用，例如 http://127.0.0.1:7897；默认使用系统/环境代理")
     parser.add_argument("--beams", type=int, default=4, help="翻译 beam search 宽度（默认 4）")
     parser.add_argument("--batch-size", type=int, default=8, help="翻译批大小（默认 8）")
     parser.add_argument("--order", choices=["zh-ja", "ja-zh"], default="zh-ja",
@@ -673,7 +714,10 @@ def process_file(video: Path, args: argparse.Namespace, translator: Translator |
         written: list[Path] = [ja_path]
         if not args.no_translate:
             assert translator is not None
-            log("[4/4] 本地离线翻译为中文 ...")
+            if translator.backend == "google":
+                log("[4/4] 在线 Google 翻译为中文 ...")
+            else:
+                log("[4/4] 本地离线翻译为中文 ...")
             translations = translator.translate([s.ja for s in segments])
             for seg, zh in zip(segments, translations):
                 seg.zh = zh
@@ -718,7 +762,8 @@ def main(argv: list[str] | None = None) -> int:
             backend, model_dir = resolve_translator(args)
             if backend == "opus" and args.target_lang != "zho_Hans":
                 warn("OPUS 日译中模型固定输出简体中文，--target-lang 不会生效。")
-            translator = Translator(backend, model_dir, args.batch_size, args.beams, args.target_lang)
+            translator = Translator(backend, model_dir, args.batch_size, args.beams,
+                                    args.target_lang, args.proxy)
         except Exception as exc:
             log(f"[错误] {exc}")
             return 2

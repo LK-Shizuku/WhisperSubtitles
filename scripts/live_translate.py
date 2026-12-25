@@ -1,11 +1,12 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
 实时日译中悬浮字幕。
 
 采集 Windows 正在播放的系统声音（WASAPI loopback），用 webrtcvad 自动断句，
 通过常驻的 whisper-server（whisper.cpp Vulkan）实时识别日语，再用本地
-OPUS-MT 翻译成中文，在一个置顶小窗中显示（中文为主 + 日文小字）。
+OPUS-MT / NLLB（或可选的在线 Google 翻译）翻译成中文，在一个置顶小窗中显示
+（中文为主 + 日文小字）。
 
 无需浏览器插件；启动后只要让视频声音在本机播放即可。
 """
@@ -585,7 +586,8 @@ class LiveApp:
         backend, model_dir = ms.resolve_translator(args)
         if backend == "opus" and self.args.target_lang != "zho_Hans":
             log("OPUS 日译中模型固定输出简体中文，--target-lang 不会生效。")
-        return ms.Translator(backend, model_dir, 8, self.args.beams, self.args.target_lang)
+        return ms.Translator(backend, model_dir, 8, self.args.beams, self.args.target_lang,
+                             getattr(self.args, "proxy", None))
 
     def _startup(self):
         import make_subtitles as ms
@@ -668,7 +670,14 @@ class LiveApp:
             loopback = sc.get_microphone(id=str(speaker.id), include_loopback=True)
             vad = VadSegmenter(mode=self.args.vad_mode, end_silence_ms=self.args.vad_silence_ms,
                                max_ms=self.args.max_segment_ms, min_ms=self.args.min_segment_ms)
-            recorder = loopback.recorder(samplerate=16000, channels=1)
+            buffer_ms = max(30, min(1000, int(getattr(self.args, "capture_buffer_ms", 100))))
+            buffer_frames = max(480, 16000 * buffer_ms // 1000)
+            try:
+                recorder = loopback.recorder(samplerate=16000, channels=1, blocksize=buffer_frames)
+                log(f"capture buffer: {buffer_ms} ms ({buffer_frames} frames)")
+            except Exception as exc:
+                log(f"capture buffer {buffer_ms} ms unavailable, using default: {exc}")
+                recorder = loopback.recorder(samplerate=16000, channels=1)
             with recorder as rec:
                 self.ui_queue.put(("ready", str(loopback.name), self.server.mode))
                 log(f"capture started: {loopback.name}")
@@ -742,6 +751,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  live-translate-debug.cmd --list-devices\n"
             "  live-translate-debug.cmd --audio-device \"USB Audio\"\n"
             "  live-translate-debug.cmd --history 2\n"
+            "  live-translate-debug.cmd --translator google --proxy http://127.0.0.1:7897\n"
         ),
     )
     parser.add_argument("--model", default=str(DEFAULT_MODEL), help="whisper.cpp 模型（默认 large-v3）")
@@ -757,11 +767,15 @@ def build_parser() -> argparse.ArgumentParser:
                         help="说完后静音多久判定一句结束（默认 500ms，越小越快）")
     parser.add_argument("--min-segment-ms", type=int, default=200, help="最短有效语音片段（默认 200ms）")
     parser.add_argument("--max-segment-ms", type=int, default=10000, help="最长语音片段（默认 10 秒）")
+    parser.add_argument("--capture-buffer-ms", type=int, default=100,
+                        help="WASAPI 环形缓冲时长（毫秒，默认 100；越大越抗系统卡顿，不增加播放延迟）")
     parser.add_argument("--history", type=int, default=1, help="小窗显示最近 N 条（默认 1）")
     parser.add_argument("--zh-only", action="store_true", help="只显示中文，不显示日文原文")
-    parser.add_argument("--translator", choices=["auto", "opus", "nllb"], default="auto",
-                        help="翻译模型：auto 默认优先 OPUS-MT")
-    parser.add_argument("--target-lang", default="zho_Hans", help="NLLB 目标语言（OPUS 固定简体）")
+    parser.add_argument("--translator", choices=["auto", "opus", "nllb", "google"], default="auto",
+                        help="翻译后端：auto（本地，优先 OPUS）/ opus / nllb / google（在线）")
+    parser.add_argument("--target-lang", default="zho_Hans",
+                        help="目标语言：NLLB 用 zho_Hans（默认）/ zho_Hant；Google 用 zho_Hans/zho_Hant 或 zh-CN/zh-TW")
+    parser.add_argument("--proxy", help="仅 Google 翻译使用，例如 http://127.0.0.1:7897；默认使用系统/环境代理")
     parser.add_argument("--beams", type=int, default=4, help="翻译 beam 数量（默认 4）")
     parser.add_argument("--opacity", type=float, default=0.88, help="悬浮窗不透明度（默认 0.88）")
     parser.add_argument("--width", type=int, default=0, help="悬浮窗宽度像素（默认自动）")
